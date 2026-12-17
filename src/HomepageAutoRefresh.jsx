@@ -2,152 +2,227 @@ import React, { useEffect } from 'react';
 import { useLocation } from 'react-router-dom';
 import config from '@plone/volto/registry';
 
-const stable = (value) => JSON.stringify(value);
+const MIN_INTERVAL_SECONDS = 10;
+const DEFAULT_INTERVAL_SECONDS = 60;
 
-function listingBlocks(content) {
+/**
+ * Find Listing blocks that have dynamic updates enabled.
+ */
+function getDynamicListings(content) {
   const blocks = content?.blocks || {};
+  const layout = content?.blocks_layout?.items || Object.keys(blocks);
 
-  return (content?.blocks_layout?.items || Object.keys(blocks))
-    .map((id) => blocks[id])
+  return layout
+    .map((id) => ({
+      id,
+      ...blocks[id],
+    }))
     .filter(
       (block) =>
-        block?.['@type'] === 'listing' &&
-        Array.isArray(block?.querystring?.query),
+        block['@type'] === 'listing' &&
+        block.dynamicUpdateEnabled === true &&
+        Array.isArray(block.querystring?.query),
     );
 }
 
-function searchPayload(block) {
+/**
+ * Determine the polling interval for a Listing block.
+ * Invalid values fall back to the default.
+ * Values below 10 seconds are clamped to 10 seconds.
+ */
+function getPollingInterval(block) {
+  const configured = Number(block.dynamicUpdateInterval);
+
+  const seconds =
+    Number.isFinite(configured) && configured > 0
+      ? configured
+      : DEFAULT_INTERVAL_SECONDS;
+
+  return Math.max(MIN_INTERVAL_SECONDS, seconds) * 1000;
+}
+
+/**
+ * Build the REST API query from the Listing block configuration.
+ */
+function getSearchPayload(block) {
   const querystring = block.querystring;
 
   return {
+    ...querystring,
     query: querystring.query,
-    ...(querystring.sort_on && {
-      sort_on: querystring.sort_on,
-    }),
-    ...(querystring.sort_order && {
-      sort_order: querystring.sort_order,
-    }),
     limit: querystring.limit ?? block.b_size ?? 20,
     b_start: 0,
     fullobjects: false,
+    metadata_fields: ['modified'],
   };
 }
 
-function itemFingerprint(item) {
-  return {
-    id: item['@id'],
-    title: item.title,
-    description: item.description,
-    modified: item.modified,
-    effective: item.effective,
-    expires: item.expires,
-    start: item.start,
-    end: item.end,
-  };
-}
-
-async function jsonFetch(url, options = {}) {
+/**
+ * Fetch JSON from Plone.
+ */
+async function fetchJSON(url, options = {}) {
   const response = await fetch(url, {
     credentials: 'same-origin',
     cache: 'no-store',
     ...options,
-    headers: { Accept: 'application/json', ...(options.headers || {}) },
+    headers: {
+      Accept: 'application/json',
+      ...options.headers,
+    },
   });
-  if (!response.ok)
-    throw new Error(`Homepage watcher: HTTP ${response.status}`);
+
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}: ${url}`);
+  }
+
   return response.json();
 }
 
-async function snapshot(apiBasePath) {
+/**
+ * Create a fingerprint of the current Listing results.
+ */
+async function getListingFingerprint(block, apiBasePath) {
   const base = apiBasePath.replace(/\/$/, '');
 
-  console.log('[HomepageAutoRefresh] Fetching homepage:', `${base}/`);
-
-  const content = await jsonFetch(`${base}/`, {
-    headers: { 'Cache-Control': 'no-cache' },
+  const result = await fetchJSON(`${base}/@querystring-search`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-cache',
+    },
+    body: JSON.stringify(getSearchPayload(block)),
   });
 
-  console.log('[HomepageAutoRefresh] Homepage content:', content);
-
-  const listings = listingBlocks(content);
-
-  console.log('[HomepageAutoRefresh] Listing blocks found:', listings.length);
-
-  if (!listings.length) return null;
-
-  const results = await Promise.all(
-    listings.map(async (block) => {
-      const response = await jsonFetch(`${base}/@querystring-search`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Cache-Control': 'no-cache',
-        },
-        body: JSON.stringify(searchPayload(block)),
-      });
-      return {
-        criteria: searchPayload(block),
-        total: response.items_total,
-        items: (response.items || []).map(itemFingerprint),
-      };
-    }),
-  );
-  return stable(results);
+  return JSON.stringify({
+    total: result.items_total,
+    items: (result.items || []).map((item) => ({
+      id: item['@id'],
+      title: item.title,
+      description: item.description,
+      modified: item.modified,
+      effective: item.effective,
+      expires: item.expires,
+      start: item.start,
+      end: item.end,
+    })),
+  });
 }
 
-/** Mount once inside the site's existing React Router, outside the editing UI. */
+/**
+ * Homepage auto-refresh component.
+ *
+ * Each enabled Listing block has its own polling interval.
+ * A changed result triggers a full homepage reload.
+ */
 export default function HomepageAutoRefresh() {
   const location = useLocation();
-  const options = config.settings.homepageAutoRefresh || {};
-  const homepagePath = options.homepagePath || '/';
-  const intervalMs = Math.max(10000, Number(options.intervalMs) || 60000);
-  const apiBasePath = options.apiBasePath || '/++api++';
+
+  const settings = config.settings.homepageAutoRefresh || {};
+
+  const homepagePath = settings.homepagePath || '/';
+  const apiBasePath = settings.apiBasePath || '/++api++';
 
   useEffect(() => {
-    if (typeof window === 'undefined' || location.pathname !== homepagePath)
+    if (typeof window === 'undefined' || location.pathname !== homepagePath) {
       return undefined;
-    // Never reload during CMS editing or when an editor toolbar is present.
-    const isEditing = () =>
-      /(?:\/edit|\/add)(?:\/|$)/.test(window.location.pathname);
+    }
+
     let cancelled = false;
-    let busy = false;
-    let baseline = null;
+    let reloading = false;
 
-    const check = async () => {
-      if (
-        cancelled ||
-        busy ||
-        document.visibilityState !== 'visible' ||
-        isEditing()
-      )
-        return;
-      busy = true;
+    const timers = [];
+    const controllers = [];
+
+    async function initialize() {
       try {
-        const current = await snapshot(apiBasePath);
-        console.log('[HomepageAutoRefresh] Checking listing changes');
-        if (cancelled || current === null) return;
-        if (baseline !== null && current !== baseline) {
-          window.location.reload();
-          return;
-        }
-        baseline = current;
-      } catch (error) {
-        // Failed requests should not cause a reload or replace the baseline.
-        console.warn('Homepage auto-refresh check failed:', error);
-      } finally {
-        busy = false;
-      }
-    };
+        const base = apiBasePath.replace(/\/$/, '');
 
-    check();
-    const timer = window.setInterval(check, intervalMs);
-    document.addEventListener('visibilitychange', check);
+        const controller = new AbortController();
+        controllers.push(controller);
+
+        // Retrieve the homepage's Listing block configurations.
+        const content = await fetchJSON(`${base}/`, {
+          signal: controller.signal,
+          headers: {
+            'Cache-Control': 'no-cache',
+          },
+        });
+
+        if (cancelled) return;
+
+        const listings = getDynamicListings(content);
+
+        listings.forEach((block) => {
+          const intervalMs = getPollingInterval(block);
+
+          let baseline = null;
+          let busy = false;
+
+          async function check() {
+            if (
+              cancelled ||
+              reloading ||
+              busy ||
+              document.visibilityState !== 'visible'
+            ) {
+              return;
+            }
+
+            busy = true;
+
+            try {
+              const fingerprint = await getListingFingerprint(
+                block,
+                apiBasePath,
+              );
+
+              if (cancelled || reloading) return;
+
+              if (baseline !== null && fingerprint !== baseline) {
+                reloading = true;
+                window.location.reload();
+                return;
+              }
+
+              baseline = fingerprint;
+            } catch (error) {
+              if (!cancelled) {
+                console.warn(
+                  `[HomepageAutoRefresh] Polling failed for ${block.id}`,
+                  error,
+                );
+              }
+            } finally {
+              busy = false;
+            }
+          }
+
+          // Establish initial fingerprint.
+          check();
+
+          // Start independent polling for this Listing block.
+          const timer = window.setInterval(check, intervalMs);
+          timers.push(timer);
+        });
+      } catch (error) {
+        if (!cancelled && error.name !== 'AbortError') {
+          console.warn('[HomepageAutoRefresh] Initialization failed!', error);
+        }
+      }
+    }
+
+    initialize();
+
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', check);
+
+      controllers.forEach((controller) => controller.abort());
+
+      timers.forEach((timer) => {
+        window.clearInterval(timer);
+      });
     };
-  }, [location.pathname, homepagePath, intervalMs, apiBasePath]);
+  }, [location.pathname, homepagePath, apiBasePath]);
 
   return null;
 }

@@ -8,10 +8,6 @@ import HomepageAutoRefresh from './HomepageAutoRefresh';
  */
 const HomepageAutoRefreshView = (OriginalView) => {
   const WrappedView = (props) => {
-    if (typeof window !== 'undefined') {
-      console.log('[HomepageAutoRefresh] View wrapper mounted');
-    }
-
     return (
       <>
         <HomepageAutoRefresh />
