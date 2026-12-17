@@ -10,6 +10,7 @@ export default function applyConfig(config) {
     intervalMs: 60000,
     homepagePath: '/',
     apiBasePath: '/++api++',
+    refreshMode: 'component',
     ...(config.settings.homepageAutoRefresh || {}),
   };
 

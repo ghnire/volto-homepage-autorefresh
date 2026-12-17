@@ -1,108 +1,137 @@
 # volto-homepage-autorefresh
 
-Volto add-on that monitors enabled Listing blocks and reloads the current page when their query results change. Supports top-level and nested Grid Listing blocks.
+A Volto add-on that monitors enabled Listing blocks and refreshes their results when content changes. Supports top-level and nested Grid Listings without modifying Volto core.
 
-Version: 0.6.0 (Reliable Change Detection)
+Current development version: 0.7.0
 
 ## Compatibility
 
-Developed and manually validated with Plone 6.0.14 and Volto 18.7.0. Other versions are not yet verified.
+Developed and manually tested with Plone 6.0.14 and Volto 18.7.0. Other versions have not been validated.
 
 ## Features
 
-- Monitoring on all supported page views, including standard Grid-nested Listing blocks.
-- Editor-controlled enable/disable and per-Listing polling interval (minimum 10 seconds; default 60 seconds).
-- Recursive Listing discovery and recursive, idempotent schema registration for available nested block configurations.
-- Full-page reload when monitored query results change.
-- Pauses polling when the tab is hidden and immediately checks again when visible.
-- One active request per Listing, with cancellation on navigation/unmount.
-- Failure recovery with exponential backoff, capped at 300 seconds; failed requests do not replace the last successful fingerprint.
-- v0.6.0 query alignment with Volto 18.7.0, including path depth, sort order, batch size, pagination, and configured GET/POST method.
+- Site-wide monitoring of enabled Listing blocks, including Listings nested inside standard Volto Grids.
+- Editor-controlled enable/disable and per-Listing polling interval (minimum 10 seconds, default 60 seconds).
+- Component-only refresh by default in v0.7.0, preserving the page and scroll offset.
+- Optional full-page reload mode for applications that prefer the earlier behavior.
+- Independent Redux subrequests for each Listing, including nested Listings.
+- Query alignment with Volto's sorting, depth, batch size, current-page pagination and GET/POST configuration.
+- Detection of additions, modifications, deletions and reordered results in the returned Listing window.
+- Visibility-aware polling, overlap prevention, request cancellation on navigation and exponential backoff after failures (up to 300 seconds).
+- Recursive, idempotent editor schema registration for available nested block configurations.
 
-## Installation and configuration
+## Installation
 
 Install the package in your Volto frontend's pnpm workspace and register `volto-homepage-autorefresh` in your project's add-on list. Restart the frontend after changes to add-on registration.
 
-The add-on's `applyConfig` registers editor settings and wraps supported page views. Load it after add-ons that register custom nested block configurations so those configurations can be discovered.
+Load this add-on after add-ons that register additional nested block configurations, so their Listing schemas can be enhanced.
 
-The default REST API base path is `/++api++`. Override it through `config.settings.homepageAutoRefresh.apiBasePath` if necessary.
+## Refresh modes (v0.7.0)
 
-Do not permanently set `config.settings.querystringSearchGet` in this add-on. The watcher follows the host Volto application's setting: POST with JSON by default, or GET with an encoded `query` URL parameter when enabled.
+The default is `component`: when polling detects a change, the add-on dispatches Volto's existing `getQueryStringResults` Redux action for the affected Listing. Other Listings and the surrounding page do not need to reload. Scroll offset is restored after the component refresh.
+
+To opt into the previous full-page behavior, configure the consuming Volto application with:
+
+```javascript
+config.settings.homepageAutoRefresh = {
+  ...config.settings.homepageAutoRefresh,
+  refreshMode: 'page',
+};
+```
+
+Supported values:
+
+- `component` (default): update only the affected Listing through Volto Redux.
+- `page`: call `window.location.reload()` when a monitored Listing changes.
+
+The add-on's `applyConfig` should initialize defaults without overriding explicit application settings:
+
+```javascript
+config.settings.homepageAutoRefresh = {
+  apiBasePath: '/++api++',
+  refreshMode: 'component',
+  ...(config.settings.homepageAutoRefresh || {}),
+};
+```
+
+The watcher should also use `settings.refreshMode || 'component'` as its fallback. Refresh mode is a frontend configuration option; v0.7.0 does not include an administrator control panel or backend companion package.
 
 ## Editor setup
 
-1. Edit a page containing a Listing block, including a Listing inside a standard Grid.
-2. Select the Listing and open the **Dynamic updates** fieldset.
-3. Enable dynamic updates and set the interval in seconds (at least 10).
-4. Configure at least one Listing criterion and save.
+1. Edit a page containing a Listing block, including a Listing inside a supported Grid.
+2. Open the Listing's **Dynamic updates** fieldset.
+3. Enable dynamic updates and set the polling interval in seconds (minimum 10).
+4. Configure at least one Listing criterion, then save.
 
-Listings without a nonempty `querystring.query` are intentionally skipped. The Plone REST API rejects an empty query with `BadRequest: No query supplied`.
+Listings with an empty or missing `querystring.query` are intentionally skipped because Plone's `@querystring-search` endpoint rejects empty queries.
 
 ## How monitoring works
 
-1. Discover enabled Listing blocks recursively in `blocks` / `blocks_layout.items` containers.
-2. Build a query matching Volto's Listing query conventions, without mutating saved block data.
-3. Query the current page context, for example `/++api++/news/@querystring-search`.
-4. Establish a baseline fingerprint from the first successful response.
-5. Compare later responses and reload the page when the returned result set changes.
+1. Discover enabled Listing blocks recursively from `blocks` and `blocks_layout.items`.
+2. Build a query matching Volto's Listing query conventions without modifying saved block data.
+3. Poll the current page context, such as `/++api++/news/@querystring-search`.
+4. Establish a baseline fingerprint from the first successful result.
+5. On a changed fingerprint, refresh the affected Listing in `component` mode or reload the page in `page` mode.
 
-The fingerprint includes `items_total` and ordered item data such as `@id`, title, description, `modified`, and date fields. It can detect additions, deletions, modifications, and reordered returned results. Only the returned result window is monitored.
+The fingerprint includes the total result count and ordered item data, including item IDs and modification metadata. The watcher monitors the currently displayed result page, not every page of a paginated collection.
 
-## v0.6.0: Query equivalence and pagination
+### Component refresh reliability
 
-The `src/listingQuery.js` helper aligns the polling request with Volto 18.7.0's Listing query handling:
+In `component` mode, the watcher targets the Listing's Redux subrequest using the page UID and the actual local Listing block ID, not the nested monitoring path. It dispatches the untransformed Listing query so Volto can apply its own query transformations.
 
-- Uses `querystring.b_size` or Volto's `settings.defaultPageSize` (25 in the tested environment).
-- Preserves configured `limit`, `query`, `sort_on`, and `sort_order`.
-- Applies Volto's `depth` transformation to path criteria (`path::depth`).
-- Converts boolean sort order to `ascending` or `descending`.
-- Computes `b_start` from the current page and batch size.
-- Uses the host application's `settings.querystringSearchGet` to choose GET or POST.
+The baseline advances only after the Redux API request succeeds. A failed request leaves the previous baseline intact so subsequent polling can retry. The existing polling lifecycle includes exponential backoff and navigation guards. The component refresh request itself is handled by Volto's API middleware and is not necessarily aborted when navigating away.
 
-The watcher reads Listing pagination from the URL using Volto's `findBlocks()` and `slugify()` conventions. A single Listing/Search pagination block uses `page`; multiple pagination blocks use a block-specific key. Nested Listing blocks count toward this decision. The local Listing block ID is kept separate from the watcher's unique nested monitor ID.
+The scroll-restoration helper saves `window.scrollX` and `window.scrollY` before refresh and restores the offsets after rendering. This preserves an absolute scroll offset, not necessarily the exact same visible item when content above it is inserted or removed.
 
-Changing the active pagination page restarts monitoring with a fresh baseline, so navigation between result pages is not mistaken for a content change.
+## Polling reliability (v0.5.0)
 
-Note: Normal Volto Listing variations can request different metadata or full objects. The watcher uses metadata suitable for fingerprinting; exact payload equality is not required, but matching item identities, order, and totals are important.
+- Pause polling and abort active polling requests while the tab is hidden.
+- Check immediately on returning to the tab, including rapid hide/show transitions.
+- Keep at most one active polling request per Listing.
+- Clear polling timers and abort polling requests on navigation/unmount.
+- Preserve the last successful fingerprint after errors and retry with exponential backoff capped at 300 seconds.
 
-## v0.5.0: Polling reliability
+For a 10-second interval, retry delays are 20, 40, 80, 160, then 300 seconds maximum. Successful requests restore the normal interval.
 
-- Polling stops while the browser tab is hidden; pending requests are aborted.
-- Returning to the tab triggers an immediate check, including after rapid tab switching.
-- Independent per-Listing scheduling prevents overlapping requests.
-- Timers and requests are cleaned up on route changes and unmount.
-- Transient errors preserve the previous successful baseline and retry with exponential backoff.
-- For a 10-second interval, successive failure delays are 20, 40, 80, 160, then 300 seconds maximum. Successful requests reset the failure counter.
+## Query and pagination behavior (v0.6.0)
 
-## Validation checklist
+The `src/listingQuery.js` helper uses Volto's configured `defaultPageSize` (25 in the tested environment) unless a Listing specifies `b_size`. It preserves query criteria, limit and sorting; transforms path depth and boolean sort order; and computes `b_start` for the active page.
 
-- [x] Top-level and Grid-nested Listing discovery and editor settings.
-- [x] Independent polling and v0.5.0 visibility, cancellation, backoff, and recovery behavior.
-- [x] Query criteria, sorting, default batch size, and first-page result equivalence on tested Listings.
-- [x] Current-page pagination, including multiple and nested Listings.
-- [x] POST and GET modes in the test environment.
-- [x] New, modified, deleted, and reordered Listing results trigger refresh.
+Pagination follows Volto's `findBlocks()` and `slugify()` conventions. A single paginated Listing/Search block uses the `page` URL parameter; multiple blocks use block-specific keys, including nested Listings. The add-on respects the host application's `settings.querystringSearchGet` for GET or POST requests.
 
-These are manual validation results reported for the test environment, not an automated cross-version test suite.
+## Validation
+
+Manually validated in the test environment:
+
+- Top-level and nested Grid Listing detection and component-only refresh.
+- Independent Listing Redux subrequests.
+- Baseline handling and retry after a failed surgical refresh.
+- Navigation during a pending Redux refresh without observed disruption.
+- Scroll restoration after a surgical refresh of a long Listing.
+- Visibility-aware polling, failure backoff and recovery.
+- Query equivalence for tested Listings, pagination, GET/POST modes and content change detection.
+
+Before deployment, test both `component` (default) and `page` modes with the consuming application's configuration.
 
 ## Limitations
 
-- Refresh is a full-page reload, not an in-place block update.
-- Nested discovery supports `blocks` and `blocks_layout` containers such as standard Volto Grid; other container formats may require adaptation.
-- Configuration registration sees nested `blocksConfig` entries available at initialization; add-on load order matters.
-- Empty-query Listing blocks are not monitored.
-- Only the active returned result window is fingerprinted, not all pages of a paginated result set.
-- Query equivalence and visibility should also be tested with anonymous users and production-specific Listing variations and permissions before v1.0.0.
-- Automated regression tests are planned, not yet included in the documented validation.
+- Component mode may briefly show Volto's loading state because its querystring reducer clears items during pending requests. The exact visual effect depends on the Listing variation.
+- Redux refresh requests are not directly cancelled by the add-on's polling `AbortController`.
+- Scroll restoration preserves numeric offset rather than anchoring a specific item.
+- Nested discovery supports standard `blocks` / `blocks_layout` containers; other container formats may require adaptation.
+- Empty-query Listings are skipped.
+- Query results depend on visitor permissions. Anonymous-user and additional Volto-version testing remain recommended before wider production deployment.
+- Automated regression tests are not yet included in this documented validation.
 
 ## Version history
 
-- v0.1.0: Initial homepage refresh.
+- v0.1.0: Homepage auto-refresh.
 - v0.2.0: Per-Listing editor settings and polling.
-- v0.3.0: Site-wide page monitoring.
-- v0.4.0: Nested Listing discovery and idempotent recursive schema registration.
-- v0.5.0: Visibility-aware polling, cancellation, overlap prevention, and failure recovery.
-- v0.6.0: Volto-aligned queries, active-page pagination, GET/POST compatibility, and validated change detection.
+- v0.3.0: Site-wide monitoring.
+- v0.4.0: Nested Listing discovery and recursive schema registration.
+- v0.5.0: Visibility-aware polling, cancellation and error recovery.
+- v0.6.0: Volto-aligned queries, pagination, GET/POST support and reliable change detection.
+- v0.7.0: Component-only refresh by default, optional full-page reload, Redux refresh success handling and scroll restoration.
 
 ## License
 

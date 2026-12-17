@@ -1,7 +1,13 @@
 import React, { useEffect } from 'react';
 import { useLocation } from 'react-router-dom';
 import config from '@plone/volto/registry';
-import { getListingSearchPayload, getListingCurrentPage } from './listingQuery';
+import { useDispatch } from 'react-redux';
+import { getQueryStringResults } from '@plone/volto/actions/querystringsearch/querystringsearch';
+import {
+  getListingSearchPayload,
+  getListingCurrentPage,
+  getListingReduxQuery,
+} from './listingQuery';
 
 const MIN_INTERVAL_SECONDS = 10;
 const DEFAULT_INTERVAL_SECONDS = 60;
@@ -93,6 +99,25 @@ async function fetchJSON(url, options = {}) {
   return response.json();
 }
 
+async function preserveScrollPosition(refresh) {
+  const scrollX = window.scrollX;
+  const scrollY = window.scrollY;
+
+  try {
+    return await refresh();
+  } finally {
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        window.scrollTo({
+          left: scrollX,
+          top: scrollY,
+          behavior: 'instant',
+        });
+      });
+    });
+  }
+}
+
 /**
  * Create a fingerprint of Listing results.
  */
@@ -146,7 +171,9 @@ async function getListingFingerprint(
  */
 export default function HomepageAutoRefresh({ content }) {
   const location = useLocation();
+  const dispatch = useDispatch();
   const settings = config.settings.homepageAutoRefresh || {};
+  const refreshMode = settings.refreshMode || 'component';
   const apiBasePath = settings.apiBasePath || '/++api++';
   const pathname = location.pathname;
   const search = location.search;
@@ -249,12 +276,36 @@ export default function HomepageAutoRefresh({ content }) {
 
           state.failures = 0;
 
-          if (state.baseline === null) {
-            state.baseline = fingerprint;
-          } else if (fingerprint !== state.baseline) {
-            reloading = true;
-            window.location.reload();
-            return;
+          if (fingerprint !== state.baseline) {
+            if (refreshMode === 'component') {
+              const subrequestID = content?.UID
+                ? `${content.UID}-${block.id}`
+                : block.id;
+
+              // Wait for Volto's API request to succeed.
+              await preserveScrollPosition(() =>
+                dispatch(
+                  getQueryStringResults(
+                    pathname,
+                    getListingReduxQuery(block),
+                    subrequestID,
+                    block.currentPage,
+                  ),
+                ),
+              );
+
+              // Do not update state after navigation or unmount.
+              if (cancelled || reloading || controller.signal.aborted) {
+                return;
+              }
+
+              // Only advance the baseline after a successful refresh.
+              state.baseline = fingerprint;
+            } else {
+              reloading = true;
+              window.location.reload();
+              return;
+            }
           }
 
           schedule(intervalMs);
@@ -340,7 +391,7 @@ export default function HomepageAutoRefresh({ content }) {
 
       pollers.forEach((poller) => poller.pause());
     };
-  }, [pathname, search, content, apiBasePath]);
+  }, [pathname, search, content, apiBasePath, refreshMode, dispatch]);
 
   return null;
 }
