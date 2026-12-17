@@ -1,36 +1,36 @@
 # volto-homepage-autorefresh
 
-Volto 18 add-on for optional, editor-controlled automatic refresh of Listing blocks on the Plone site homepage. When the results of an enabled Listing block change, the browser reloads the entire homepage. Disabled listings are not polled.
+Editor-controlled, per-Listing-block dynamic updates for Volto 18. When the results of an enabled Listing block change, the browser reloads the **current page**. This v0.3.0 development version extends the v0.2.0 homepage implementation to other pages.
 
-Tested in a development environment with Volto 18.7.0, Plone 6.0.14, and plone.restapi 9.9.0. Production deployment has not yet been validated.
+Tested with Volto 18.7.0, Plone 6.0.14 and plone.restapi 9.9.0 in a Cookieplone test environment. Not yet production validated.
 
 ## Features
 
 - Adds a **Dynamic updates** fieldset to the standard Volto Listing block editor.
-- Editors can enable updates per Listing block and set an interval in seconds.
-- Default interval: **60 seconds**. Minimum enforced interval: **10 seconds**.
-- Each enabled Listing block is polled independently.
-- Detects changes to the returned listing results, including additions, removals, ordering, title, description, and modification timestamp (including body edits when `modified` metadata is returned).
-- Reloads the whole homepage when a monitored listing changes; does not update a block in place.
-- Polls only while the browser tab is visible. Network failures do not trigger a reload.
-- Preserves existing Listing variations, including **Summary**.
+- Per-block **Enable dynamic updates** checkbox, disabled by default.
+- Per-block **Update interval (seconds)**, shown when enabled; default 60 seconds, minimum 10 seconds (enforced at runtime).
+- Independent polling for enabled Listing blocks, including on non-root pages.
+- Requests `modified` metadata to detect edits to listed content as well as changes to titles, descriptions, membership and ordering.
+- Full page reload only when a monitored result changes.
+- Skips polling when the tab is hidden or the visitor is on an edit/add route.
+- Retains standard Listing variations such as Summary.
 
-## Installation (pnpm workspace)
+## Installation
 
-Place the add-on at:
+For a local Cookieplone/pnpm workspace, place the add-on at:
 
 ```text
 frontend/packages/volto-homepage-autorefresh/
 ```
 
-Ensure `frontend/pnpm-workspace.yaml` includes `packages/*`, then from `frontend/` run:
+Ensure `frontend/pnpm-workspace.yaml` includes `packages/*`. From `frontend/`, run:
 
 ```sh
 pnpm install
 pnpm add -w volto-homepage-autorefresh@workspace:*
 ```
 
-Register the add-on in `frontend/volto.config.js`:
+Register the package in `frontend/volto.config.js`, keeping your existing add-ons and theme:
 
 ```js
 const addons = [
@@ -38,32 +38,28 @@ const addons = [
   'volto-sparknet',
 ];
 const theme = '';
-
 module.exports = { addons, theme };
 ```
 
-Adapt the other add-ons and theme to your project. The package must be resolvable by the frontend build, not merely discoverable by `pnpm --filter`.
+Adjust the list and theme for your project. The package must be resolvable by the frontend build, not only visible to `pnpm --filter`.
 
-For a separate GitHub installation, use a Git dependency or published package with appropriate access to the private repository, and ensure the dependency is available to the frontend application. Workspace-only development dependencies may need adjustment outside the monorepo.
+For a private GitHub installation, configure Git authentication and install the repository as a dependency of the frontend application. `workspace:*` development dependencies may need adaptation outside the monorepo.
 
 ## Activation
 
-**No manual React mount is required in this version.** The add-on's `src/index.js` registers `HomepageAutoRefreshView` as a wrapper around `config.views.defaultView`. The wrapper mounts `HomepageAutoRefresh` while preserving the original page rendering.
+No manual React mount is required. `src/index.js` registers `HomepageAutoRefreshView` wrappers around the default, layout and content-type views in `config.views`. The wrapper passes the rendered page's `content` to `HomepageAutoRefresh` while preserving the original view.
 
-The current integration is intended for the Plone site root (`/`) rendered through Volto's default view. Other page-level layouts or content-type-specific views may bypass this wrapper.
+Custom views registered after this add-on may bypass the wrapper; check add-on order if necessary.
 
-## Editor configuration
+## Editor settings
 
-1. Open the homepage in Volto edit mode.
-2. Select a standard **Listing** block.
-3. Expand **Dynamic updates**.
-4. Enable **Enable dynamic updates**.
-5. Set **Update interval (seconds)**, for example `15`, `60`, or `120`.
-6. Save the page.
+1. Edit a page containing a standard Listing block.
+2. Select the Listing block and expand **Dynamic updates**.
+3. Check **Enable dynamic updates**.
+4. Set **Update interval (seconds)**, for example `15` or `60`.
+5. Save the page and reload it to activate the settings.
 
-The interval field appears only when the checkbox is enabled. A disabled Listing block is not monitored. Invalid intervals below 10 seconds are clamped to 10 seconds at runtime as a safeguard.
-
-The settings are stored on each Listing block as:
+The saved block data includes:
 
 ```json
 {
@@ -72,58 +68,58 @@ The settings are stored on each Listing block as:
 }
 ```
 
-Changes to these settings take effect when the homepage is loaded again.
+Disabled blocks are not polled. The runtime clamps intervals below 10 seconds to 10 seconds.
+
+**Important:** Configure at least one actual search criterion under **Criteria**. An enabled Listing block without a nonempty `querystring.query` is skipped. Sending an empty query produced `BadRequest: No query supplied` with plone.restapi 9.9.0.
 
 ## Configuration
 
-The add-on registers these defaults in `src/index.js`:
+The watcher uses the add-on setting `apiBasePath`, defaulting to `/++api++`, which must be a same-origin route to Plone's REST API:
 
 ```js
 config.settings.homepageAutoRefresh = {
-  intervalMs: 60000,
-  homepagePath: '/',
   apiBasePath: '/++api++',
   ...(config.settings.homepageAutoRefresh || {}),
 };
 ```
 
-`homepagePath` and `apiBasePath` are used by the watcher. `apiBasePath` must be a same-origin browser-accessible route to the Plone REST API. **The per-block `dynamicUpdateInterval` setting controls polling in v0.2.0; `intervalMs` is retained from v0.1.0 and is not the active per-block timer.**
-
-If overriding configuration from another add-on, ensure it loads after `volto-homepage-autorefresh` in `volto.config.js`.
+Polling frequency is controlled by each block's `dynamicUpdateInterval`, not by the legacy global `intervalMs`. The former `homepagePath` restriction no longer applies.
 
 ## How it works
 
-1. On the homepage, fetches the Plone site root from `/++api++/`.
-2. Reads top-level blocks in `blocks` and `blocks_layout.items`.
-3. Selects Listing blocks with `dynamicUpdateEnabled === true` and a valid `querystring.query` array.
-4. Uses each block's saved query and sorting options to POST to `/++api++/@querystring-search` at its own interval.
-5. Requests `metadata_fields: ['modified']` to detect body-content edits in addition to changes to the catalog summaries.
-6. Establishes an initial fingerprint from the first successful result for each block; subsequent differences cause `window.location.reload()`.
+1. Volto supplies the current page content through the view wrapper; no separate homepage-content request is required.
+2. The watcher finds **top-level** Listing blocks in `content.blocks` / `content.blocks_layout.items` that have `dynamicUpdateEnabled === true` and a nonempty `querystring.query`.
+3. Each enabled block gets its own timer, clamped to at least 10 seconds.
+4. Each timer POSTs the block's query, sorting and result limit to the **current page's** `@querystring-search` endpoint, such as `/++api++/news/@querystring-search`.
+5. The request includes `metadata_fields: ['modified']`. The first successful response establishes a fingerprint; a later change triggers `window.location.reload()`.
+6. When the visitor navigates away, the component cleans up the previous page's timers.
 
-A normal page reload is intentional. If results do not change, the page is not reloaded.
+Polling is not an unconditional reload. If results stay the same, the page stays open.
 
 ## Testing
 
-1. Create two Listing blocks on the homepage, such as News and Events.
-2. Enable dynamic updates for both, with different intervals (for example 15 and 60 seconds).
-3. Open the homepage in a visible browser tab and inspect **DevTools > Network > Fetch/XHR** for `@querystring-search` calls.
-4. Confirm each enabled block is polled at its configured frequency.
-5. In another session, publish an item that matches one of the queries; confirm the homepage reloads after the next successful changed-result check.
-6. Edit the body of a listed News Item; confirm the `modified` field changes in the search response and that the homepage reloads.
-7. Disable both blocks, save, and reload the homepage; confirm the watcher makes no listing polling requests.
-8. Repeat with an anonymous visitor and with the tab hidden.
+1. Add two Listing blocks with nonempty criteria to a page and enable dynamic updates with different intervals, for example 15 and 60 seconds.
+2. In browser DevTools, open **Network > Fetch/XHR** and filter for `@querystring-search`; verify the polling frequency.
+3. Publish a matching News Item or Event in another session; verify the current page reloads after a changed-result poll.
+4. Edit the body of a listed News Item; verify the response includes `modified` and the page reloads.
+5. Disable dynamic updates, save, reload, and confirm polling stops.
+6. Repeat on a non-root page, such as `/news`, then navigate between pages and verify timers switch to the active page.
+7. Test with an anonymous visitor and with the tab hidden.
 
 ## Limitations
 
-- Currently monitors **only top-level Listing blocks on the Plone site root**. Nested listings and other pages are not supported by the existing watcher.
-- The wrapper targets the **default page view**. A custom page layout or content-type view may require additional integration.
-- A change triggers a **full-page reload**, not an in-place block update.
-- Catalog responses and cache policies affect change detection. `modified` must be returned by `@querystring-search`; this was verified in the test environment after adding `metadata_fields: ['modified']`.
-- The watcher monitors results visible to the current authenticated or anonymous visitor. Private content is not necessarily visible to anonymous visitors.
-- Editors' changes to block polling settings are picked up on the next page load, not live while the page remains open.
-- If multiple enabled blocks are present, each creates its own polling requests. Use sensible intervals to avoid unnecessary backend load.
-- Production cache behavior, reverse proxies, permissions, and add-on interactions should be validated before deployment.
+- **Only top-level Listing blocks** are discovered. Nested listings inside grids, columns, or other containers are not yet supported.
+- **Empty or missing query criteria are not supported** and the watcher skips those blocks rather than sending invalid or unrestricted queries.
+- Search requests use the current page as their context. Verify relative-path criteria return the same results as Volto's native Listing block on non-root pages.
+- The watcher reloads the **whole page**, not an individual block.
+- Coverage depends on the view registries wrapped when the add-on is initialized; custom view registration order matters.
+- API permissions and caching affect the returned results. Private items visible to administrators may not be visible to anonymous visitors.
+- Configuration changes take effect on the next page load. Multiple enabled blocks increase backend request volume.
 
-## Development
+## Version history
 
-The original homepage-wide polling implementation is preserved in Git as `v0.1.0`. Per-block editor settings and independent polling are being developed as v0.2.0. Keep temporary debugging `console.log` statements out of release builds; retain warnings for failed API requests.
+- **v0.1.0:** Initial homepage-wide Listing block polling.
+- **v0.2.0:** Editor-controlled per-block polling and modification detection.
+- **v0.3.0 (development):** Site-wide support for standard top-level Listing blocks with explicit criteria.
+
+Remove temporary diagnostic `console.log()` calls before release; retain useful warnings for failed API requests.

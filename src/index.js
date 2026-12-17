@@ -31,8 +31,33 @@ export default function applyConfig(config) {
     };
   }
 
-  // Preserve the working homepage view wrapper
-  config.views.defaultView = HomepageAutoRefreshView(config.views.defaultView);
+  // Reuse wrappers for views referenced by multiple registries.
+  const wrappedViews = new WeakMap();
+
+  const wrapView = (View) => {
+    if (!View) return View;
+
+    if (!wrappedViews.has(View)) {
+      wrappedViews.set(View, HomepageAutoRefreshView(View));
+    }
+
+    return wrappedViews.get(View);
+  };
+
+  // Default page view
+  config.views.defaultView = wrapView(config.views.defaultView);
+
+  // Explicit page layouts
+  Object.keys(config.views.layoutViews || {}).forEach((name) => {
+    config.views.layoutViews[name] = wrapView(config.views.layoutViews[name]);
+  });
+
+  // Content-type-specific views
+  Object.keys(config.views.contentTypesViews || {}).forEach((name) => {
+    config.views.contentTypesViews[name] = wrapView(
+      config.views.contentTypesViews[name],
+    );
+  });
 
   return config;
 }

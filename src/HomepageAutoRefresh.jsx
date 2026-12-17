@@ -6,13 +6,14 @@ const MIN_INTERVAL_SECONDS = 10;
 const DEFAULT_INTERVAL_SECONDS = 60;
 
 /**
- * Find Listing blocks that have dynamic updates enabled.
+ * Find enabled Listing blocks in the current page.
  */
 function getDynamicListings(content) {
   const blocks = content?.blocks || {};
   const layout = content?.blocks_layout?.items || Object.keys(blocks);
 
   return layout
+    .filter((id) => blocks[id])
     .map((id) => ({
       id,
       ...blocks[id],
@@ -21,14 +22,15 @@ function getDynamicListings(content) {
       (block) =>
         block['@type'] === 'listing' &&
         block.dynamicUpdateEnabled === true &&
-        Array.isArray(block.querystring?.query),
+        Array.isArray(block.querystring?.query) &&
+        block.querystring.query.length > 0,
     );
 }
 
 /**
  * Determine the polling interval for a Listing block.
- * Invalid values fall back to the default.
- * Values below 10 seconds are clamped to 10 seconds.
+ * Minimum: 10 seconds.
+ * Default: 60 seconds.
  */
 function getPollingInterval(block) {
   const configured = Number(block.dynamicUpdateInterval);
@@ -42,7 +44,7 @@ function getPollingInterval(block) {
 }
 
 /**
- * Build the REST API query from the Listing block configuration.
+ * Build the REST API query using the Listing block configuration.
  */
 function getSearchPayload(block) {
   const querystring = block.querystring;
@@ -58,7 +60,7 @@ function getSearchPayload(block) {
 }
 
 /**
- * Fetch JSON from Plone.
+ * Fetch JSON from the Plone REST API.
  */
 async function fetchJSON(url, options = {}) {
   const response = await fetch(url, {
@@ -79,12 +81,17 @@ async function fetchJSON(url, options = {}) {
 }
 
 /**
- * Create a fingerprint of the current Listing results.
+ * Create a fingerprint of the Listing block results.
  */
-async function getListingFingerprint(block, apiBasePath) {
+async function getListingFingerprint(block, apiBasePath, pathname) {
   const base = apiBasePath.replace(/\/$/, '');
 
-  const result = await fetchJSON(`${base}/@querystring-search`, {
+  // Use the current page as the query context.
+  const pagePath = pathname === '/' ? '' : pathname.replace(/\/$/, '');
+
+  const endpoint = `${base}${pagePath}/@querystring-search`;
+
+  const result = await fetchJSON(endpoint, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -95,6 +102,7 @@ async function getListingFingerprint(block, apiBasePath) {
 
   return JSON.stringify({
     total: result.items_total,
+
     items: (result.items || []).map((item) => ({
       id: item['@id'],
       title: item.title,
@@ -109,21 +117,35 @@ async function getListingFingerprint(block, apiBasePath) {
 }
 
 /**
- * Homepage auto-refresh component.
+ * Site-wide Listing block auto-refresh.
  *
- * Each enabled Listing block has its own polling interval.
- * A changed result triggers a full homepage reload.
+ * Monitors enabled Listing blocks on the current page.
+ * Each Listing block has its own polling interval.
+ *
+ * Reloads the page when monitored results change.
  */
-export default function HomepageAutoRefresh() {
+export default function HomepageAutoRefresh({ content }) {
   const location = useLocation();
 
   const settings = config.settings.homepageAutoRefresh || {};
 
-  const homepagePath = settings.homepagePath || '/';
   const apiBasePath = settings.apiBasePath || '/++api++';
 
+  const pathname = location.pathname;
+
   useEffect(() => {
-    if (typeof window === 'undefined' || location.pathname !== homepagePath) {
+    // Browser-only functionality.
+    if (typeof window === 'undefined') {
+      return undefined;
+    }
+
+    // Never poll while editing or adding content.
+    if (/(?:\/edit|\/add)(?:\/|$)/.test(pathname)) {
+      return undefined;
+    }
+
+    // Wait until the current page content is available.
+    if (!content?.blocks) {
       return undefined;
     }
 
@@ -131,98 +153,108 @@ export default function HomepageAutoRefresh() {
     let reloading = false;
 
     const timers = [];
-    const controllers = [];
+    console.log('[AutoRefresh] Current page:', pathname);
 
-    async function initialize() {
-      try {
-        const base = apiBasePath.replace(/\/$/, '');
+    console.log('[AutoRefresh] Content type:', content?.['@type']);
 
-        const controller = new AbortController();
-        controllers.push(controller);
+    console.log('[AutoRefresh] Blocks:', content?.blocks);
 
-        // Retrieve the homepage's Listing block configurations.
-        const content = await fetchJSON(`${base}/`, {
-          signal: controller.signal,
-          headers: {
-            'Cache-Control': 'no-cache',
-          },
-        });
+    console.log('[AutoRefresh] Blocks layout:', content?.blocks_layout);
+    Object.entries(content?.blocks || {}).forEach(([id, block]) => {
+      console.log('[AutoRefresh] Block:', {
+        id,
+        type: block['@type'],
+        dynamicUpdateEnabled: block.dynamicUpdateEnabled,
+        dynamicUpdateInterval: block.dynamicUpdateInterval,
+        querystring: block.querystring,
+      });
+    });
 
-        if (cancelled) return;
+    const listings = getDynamicListings(content);
 
-        const listings = getDynamicListings(content);
+    console.log(
+      `[AutoRefresh] Monitoring ${listings.length} Listing block(s) on ${pathname}`,
+    );
 
-        listings.forEach((block) => {
-          const intervalMs = getPollingInterval(block);
+    listings.forEach((block) => {
+      const intervalMs = getPollingInterval(block);
 
-          let baseline = null;
-          let busy = false;
+      let baseline = null;
+      let busy = false;
 
-          async function check() {
-            if (
-              cancelled ||
-              reloading ||
-              busy ||
-              document.visibilityState !== 'visible'
-            ) {
-              return;
-            }
+      async function check() {
+        if (
+          cancelled ||
+          reloading ||
+          busy ||
+          document.visibilityState !== 'visible'
+        ) {
+          return;
+        }
 
-            busy = true;
+        busy = true;
 
-            try {
-              const fingerprint = await getListingFingerprint(
-                block,
-                apiBasePath,
-              );
+        try {
+          const fingerprint = await getListingFingerprint(
+            block,
+            apiBasePath,
+            pathname,
+          );
 
-              if (cancelled || reloading) return;
-
-              if (baseline !== null && fingerprint !== baseline) {
-                reloading = true;
-                window.location.reload();
-                return;
-              }
-
-              baseline = fingerprint;
-            } catch (error) {
-              if (!cancelled) {
-                console.warn(
-                  `[HomepageAutoRefresh] Polling failed for ${block.id}`,
-                  error,
-                );
-              }
-            } finally {
-              busy = false;
-            }
+          if (cancelled || reloading) {
+            return;
           }
 
-          // Establish initial fingerprint.
-          check();
+          // Establish the initial result fingerprint.
+          if (baseline === null) {
+            baseline = fingerprint;
+            return;
+          }
 
-          // Start independent polling for this Listing block.
-          const timer = window.setInterval(check, intervalMs);
-          timers.push(timer);
-        });
-      } catch (error) {
-        if (!cancelled && error.name !== 'AbortError') {
-          console.warn('[HomepageAutoRefresh] Initialization failed!', error);
+          // Reload when the Listing results change.
+          if (fingerprint !== baseline) {
+            console.log(
+              `[AutoRefresh] Listing ${block.id} changed. Reloading ${pathname}`,
+            );
+
+            reloading = true;
+
+            window.location.reload();
+          }
+        } catch (error) {
+          if (!cancelled) {
+            console.warn(
+              `[AutoRefresh] Polling failed for Listing ${block.id}`,
+              error,
+            );
+          }
+        } finally {
+          busy = false;
         }
       }
-    }
 
-    initialize();
+      // Establish the initial fingerprint.
+      check();
 
+      // Start independent polling.
+      const timer = window.setInterval(check, intervalMs);
+
+      timers.push(timer);
+
+      console.log(
+        `[AutoRefresh] Listing ${block.id}: ${intervalMs / 1000}s interval`,
+      );
+    });
+
+    // Stop all timers when navigating away or unmounting.
     return () => {
       cancelled = true;
-
-      controllers.forEach((controller) => controller.abort());
 
       timers.forEach((timer) => {
         window.clearInterval(timer);
       });
     };
-  }, [location.pathname, homepagePath, apiBasePath]);
+  }, [pathname, content, apiBasePath]);
 
   return null;
 }
