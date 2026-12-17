@@ -107,14 +107,22 @@ async function getListingFingerprint(
   const pagePath = pathname === '/' ? '' : pathname.replace(/\/$/, '');
   const endpoint = `${base}${pagePath}/@querystring-search`;
 
-  const result = await fetchJSON(endpoint, {
-    method: 'POST',
+  const payload = getListingSearchPayload(block, currentPage);
+
+  const useGet = config.settings.querystringSearchGet === true;
+
+  const requestUrl = useGet
+    ? `${endpoint}?query=${encodeURIComponent(JSON.stringify(payload))}`
+    : endpoint;
+
+  const result = await fetchJSON(requestUrl, {
+    method: useGet ? 'GET' : 'POST',
     signal,
     headers: {
-      'Content-Type': 'application/json',
+      ...(useGet ? {} : { 'Content-Type': 'application/json' }),
       'Cache-Control': 'no-cache',
     },
-    body: JSON.stringify(getListingSearchPayload(block, currentPage)),
+    ...(useGet ? {} : { body: JSON.stringify(payload) }),
   });
 
   return JSON.stringify({
