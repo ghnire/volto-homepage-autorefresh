@@ -1,5 +1,6 @@
 import HomepageAutoRefreshView from './HomepageAutoRefreshView';
 import ListingAutoRefreshSchema from './ListingAutoRefreshSchema';
+import registerListingSchema from './registerListingSchema';
 
 export { default as HomepageAutoRefresh } from './HomepageAutoRefresh';
 
@@ -12,24 +13,7 @@ export default function applyConfig(config) {
     ...(config.settings.homepageAutoRefresh || {}),
   };
 
-  // Extend the standard Volto Listing block schema
-  const listingConfig = config.blocks.blocksConfig.listing;
-
-  if (listingConfig) {
-    // Preserve any existing schema enhancer
-    const originalSchemaEnhancer = listingConfig.schemaEnhancer;
-
-    listingConfig.schemaEnhancer = (args) => {
-      const schema = originalSchemaEnhancer
-        ? originalSchemaEnhancer(args)
-        : args.schema;
-
-      return ListingAutoRefreshSchema({
-        ...args,
-        schema,
-      });
-    };
-  }
+  registerListingSchema(config.blocks.blocksConfig);
 
   // Reuse wrappers for views referenced by multiple registries.
   const wrappedViews = new WeakMap();

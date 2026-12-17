@@ -6,25 +6,63 @@ const MIN_INTERVAL_SECONDS = 10;
 const DEFAULT_INTERVAL_SECONDS = 60;
 
 /**
- * Find enabled Listing blocks in the current page.
+ * Recursively discover enabled Listing blocks.
+ *
+ * Supports:
+ * - Top-level Listing blocks
+ * - Listing blocks inside Grid blocks
+ * - Multiple levels of nested Grid blocks
+ *
+ * Each Listing block retains its own polling configuration.
  */
 function getDynamicListings(content) {
-  const blocks = content?.blocks || {};
-  const layout = content?.blocks_layout?.items || Object.keys(blocks);
+  const listings = [];
+  const visited = new WeakSet();
 
-  return layout
-    .filter((id) => blocks[id])
-    .map((id) => ({
-      id,
-      ...blocks[id],
-    }))
-    .filter(
-      (block) =>
+  function traverse(container, parentPath = '') {
+    if (!container || typeof container !== 'object' || visited.has(container)) {
+      return;
+    }
+
+    visited.add(container);
+
+    const blocks = container.blocks || {};
+    const layout = container.blocks_layout?.items;
+
+    const blockIds = Array.isArray(layout) ? layout : Object.keys(blocks);
+
+    blockIds.forEach((id) => {
+      const block = blocks[id];
+
+      if (!block || typeof block !== 'object') {
+        return;
+      }
+
+      const blockPath = parentPath ? `${parentPath}/${id}` : id;
+
+      // Check whether this is an enabled Listing block.
+      if (
         block['@type'] === 'listing' &&
         block.dynamicUpdateEnabled === true &&
         Array.isArray(block.querystring?.query) &&
-        block.querystring.query.length > 0,
-    );
+        block.querystring.query.length > 0
+      ) {
+        listings.push({
+          ...block,
+          id: blockPath,
+        });
+      }
+
+      // Recursively inspect nested containers.
+      if (block.blocks && block.blocks_layout) {
+        traverse(block, blockPath);
+      }
+    });
+  }
+
+  traverse(content);
+
+  return listings;
 }
 
 /**
@@ -153,28 +191,8 @@ export default function HomepageAutoRefresh({ content }) {
     let reloading = false;
 
     const timers = [];
-    console.log('[AutoRefresh] Current page:', pathname);
-
-    console.log('[AutoRefresh] Content type:', content?.['@type']);
-
-    console.log('[AutoRefresh] Blocks:', content?.blocks);
-
-    console.log('[AutoRefresh] Blocks layout:', content?.blocks_layout);
-    Object.entries(content?.blocks || {}).forEach(([id, block]) => {
-      console.log('[AutoRefresh] Block:', {
-        id,
-        type: block['@type'],
-        dynamicUpdateEnabled: block.dynamicUpdateEnabled,
-        dynamicUpdateInterval: block.dynamicUpdateInterval,
-        querystring: block.querystring,
-      });
-    });
 
     const listings = getDynamicListings(content);
-
-    console.log(
-      `[AutoRefresh] Monitoring ${listings.length} Listing block(s) on ${pathname}`,
-    );
 
     listings.forEach((block) => {
       const intervalMs = getPollingInterval(block);
@@ -213,10 +231,6 @@ export default function HomepageAutoRefresh({ content }) {
 
           // Reload when the Listing results change.
           if (fingerprint !== baseline) {
-            console.log(
-              `[AutoRefresh] Listing ${block.id} changed. Reloading ${pathname}`,
-            );
-
             reloading = true;
 
             window.location.reload();
@@ -240,10 +254,6 @@ export default function HomepageAutoRefresh({ content }) {
       const timer = window.setInterval(check, intervalMs);
 
       timers.push(timer);
-
-      console.log(
-        `[AutoRefresh] Listing ${block.id}: ${intervalMs / 1000}s interval`,
-      );
     });
 
     // Stop all timers when navigating away or unmounting.
