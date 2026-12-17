@@ -56,3 +56,25 @@ export function getListingCurrentPage(content, blockId, search = '') {
 
   return Number.isInteger(page) && page > 0 ? page : 1;
 }
+
+export function getListingReduxQuery(block) {
+  const { settings } = config;
+  const querystring = block.querystring || block;
+
+  const b_size = querystring.b_size ?? settings.defaultPageSize;
+
+  const fields = ['limit', 'query', 'sort_on', 'sort_order', 'depth'];
+
+  const query = {
+    b_size,
+    metadata_fields: '_all',
+  };
+
+  fields.forEach((name) => {
+    if (Object.prototype.hasOwnProperty.call(querystring, name)) {
+      query[name] = querystring[name];
+    }
+  });
+
+  return JSON.parse(JSON.stringify(query));
+}

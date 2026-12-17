@@ -1,6 +1,6 @@
 {
   "name": "volto-homepage-autorefresh",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Volto addon to automatically refresh a page when a change is detected in items in a (nested) list block.",
   "main": "src/index.js",
   "license": "MIT",
