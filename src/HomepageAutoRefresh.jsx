@@ -152,10 +152,6 @@ export default function HomepageAutoRefresh() {
 
         const listings = getDynamicListings(content);
 
-        console.log(
-          `[HomepageAutoRefresh] Monitoring ${listings.length} Listing block(s)`,
-        );
-
         listings.forEach((block) => {
           const intervalMs = getPollingInterval(block);
 
@@ -183,10 +179,6 @@ export default function HomepageAutoRefresh() {
               if (cancelled || reloading) return;
 
               if (baseline !== null && fingerprint !== baseline) {
-                console.log(
-                  `[HomepageAutoRefresh] Listing ${block.id} changed. Reloading.`,
-                );
-
                 reloading = true;
                 window.location.reload();
                 return;
@@ -211,10 +203,6 @@ export default function HomepageAutoRefresh() {
           // Start independent polling for this Listing block.
           const timer = window.setInterval(check, intervalMs);
           timers.push(timer);
-
-          console.log(
-            `[HomepageAutoRefresh] Listing ${block.id}: ${intervalMs / 1000}s interval`,
-          );
         });
       } catch (error) {
         if (!cancelled && error.name !== 'AbortError') {
