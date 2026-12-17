@@ -4,16 +4,10 @@ import config from '@plone/volto/registry';
 
 const MIN_INTERVAL_SECONDS = 10;
 const DEFAULT_INTERVAL_SECONDS = 60;
+const MAX_BACKOFF_MS = 300000;
 
 /**
  * Recursively discover enabled Listing blocks.
- *
- * Supports:
- * - Top-level Listing blocks
- * - Listing blocks inside Grid blocks
- * - Multiple levels of nested Grid blocks
- *
- * Each Listing block retains its own polling configuration.
  */
 function getDynamicListings(content) {
   const listings = [];
@@ -28,7 +22,6 @@ function getDynamicListings(content) {
 
     const blocks = container.blocks || {};
     const layout = container.blocks_layout?.items;
-
     const blockIds = Array.isArray(layout) ? layout : Object.keys(blocks);
 
     blockIds.forEach((id) => {
@@ -40,7 +33,6 @@ function getDynamicListings(content) {
 
       const blockPath = parentPath ? `${parentPath}/${id}` : id;
 
-      // Check whether this is an enabled Listing block.
       if (
         block['@type'] === 'listing' &&
         block.dynamicUpdateEnabled === true &&
@@ -53,7 +45,6 @@ function getDynamicListings(content) {
         });
       }
 
-      // Recursively inspect nested containers.
       if (block.blocks && block.blocks_layout) {
         traverse(block, blockPath);
       }
@@ -66,9 +57,7 @@ function getDynamicListings(content) {
 }
 
 /**
- * Determine the polling interval for a Listing block.
- * Minimum: 10 seconds.
- * Default: 60 seconds.
+ * Determine the polling interval.
  */
 function getPollingInterval(block) {
   const configured = Number(block.dynamicUpdateInterval);
@@ -82,7 +71,7 @@ function getPollingInterval(block) {
 }
 
 /**
- * Build the REST API query using the Listing block configuration.
+ * Build the REST API query.
  */
 function getSearchPayload(block) {
   const querystring = block.querystring;
@@ -119,18 +108,16 @@ async function fetchJSON(url, options = {}) {
 }
 
 /**
- * Create a fingerprint of the Listing block results.
+ * Create a fingerprint of Listing results.
  */
-async function getListingFingerprint(block, apiBasePath, pathname) {
+async function getListingFingerprint(block, apiBasePath, pathname, signal) {
   const base = apiBasePath.replace(/\/$/, '');
-
-  // Use the current page as the query context.
   const pagePath = pathname === '/' ? '' : pathname.replace(/\/$/, '');
-
   const endpoint = `${base}${pagePath}/@querystring-search`;
 
   const result = await fetchJSON(endpoint, {
     method: 'POST',
+    signal,
     headers: {
       'Content-Type': 'application/json',
       'Cache-Control': 'no-cache',
@@ -156,113 +143,197 @@ async function getListingFingerprint(block, apiBasePath, pathname) {
 
 /**
  * Site-wide Listing block auto-refresh.
- *
- * Monitors enabled Listing blocks on the current page.
- * Each Listing block has its own polling interval.
- *
- * Reloads the page when monitored results change.
  */
 export default function HomepageAutoRefresh({ content }) {
   const location = useLocation();
-
   const settings = config.settings.homepageAutoRefresh || {};
-
   const apiBasePath = settings.apiBasePath || '/++api++';
-
   const pathname = location.pathname;
 
   useEffect(() => {
-    // Browser-only functionality.
     if (typeof window === 'undefined') {
       return undefined;
     }
 
-    // Never poll while editing or adding content.
     if (/(?:\/edit|\/add)(?:\/|$)/.test(pathname)) {
       return undefined;
     }
 
-    // Wait until the current page content is available.
     if (!content?.blocks) {
       return undefined;
     }
 
+    const listings = getDynamicListings(content);
+
     let cancelled = false;
     let reloading = false;
 
-    const timers = [];
+    const pollers = [];
 
-    const listings = getDynamicListings(content);
-
+    /**
+     * Create an independent polling controller for each Listing.
+     */
     listings.forEach((block) => {
       const intervalMs = getPollingInterval(block);
 
-      let baseline = null;
-      let busy = false;
+      const state = {
+        baseline: null,
+        failures: 0,
+        timer: null,
+        controller: null,
+        busy: false,
+      };
+
+      function clearTimer() {
+        if (state.timer !== null) {
+          window.clearTimeout(state.timer);
+          state.timer = null;
+        }
+      }
+
+      function abortRequest() {
+        if (state.controller) {
+          state.controller.abort();
+          state.controller = null;
+        }
+      }
+
+      function schedule(delay) {
+        clearTimer();
+
+        if (cancelled || reloading || document.visibilityState !== 'visible') {
+          return;
+        }
+
+        state.timer = window.setTimeout(check, delay);
+      }
 
       async function check() {
         if (
           cancelled ||
           reloading ||
-          busy ||
+          state.busy ||
           document.visibilityState !== 'visible'
         ) {
           return;
         }
 
-        busy = true;
+        clearTimer();
+
+        state.busy = true;
+
+        const controller = new AbortController();
+        state.controller = controller;
 
         try {
           const fingerprint = await getListingFingerprint(
             block,
             apiBasePath,
             pathname,
+            controller.signal,
           );
 
-          if (cancelled || reloading) {
+          if (
+            cancelled ||
+            reloading ||
+            controller.signal.aborted ||
+            document.visibilityState !== 'visible'
+          ) {
             return;
           }
 
-          // Establish the initial result fingerprint.
-          if (baseline === null) {
-            baseline = fingerprint;
-            return;
-          }
+          state.failures = 0;
 
-          // Reload when the Listing results change.
-          if (fingerprint !== baseline) {
+          if (state.baseline === null) {
+            state.baseline = fingerprint;
+          } else if (fingerprint !== state.baseline) {
             reloading = true;
-
             window.location.reload();
+            return;
           }
+
+          schedule(intervalMs);
         } catch (error) {
-          if (!cancelled) {
-            console.warn(
-              `[AutoRefresh] Polling failed for Listing ${block.id}`,
-              error,
-            );
+          if (
+            cancelled ||
+            reloading ||
+            controller.signal.aborted ||
+            error.name === 'AbortError'
+          ) {
+            return;
           }
+
+          state.failures += 1;
+
+          const backoff = Math.min(
+            intervalMs * 2 ** state.failures,
+            MAX_BACKOFF_MS,
+          );
+
+          console.warn(
+            `[AutoRefresh] Polling failed for Listing ${block.id}. ` +
+              `Retrying in ${backoff / 1000}s.`,
+            error,
+          );
+
+          schedule(backoff);
         } finally {
-          busy = false;
+          if (state.controller === controller) {
+            state.controller = null;
+          }
+
+          state.busy = false;
         }
       }
 
+      function pause() {
+        clearTimer();
+        abortRequest();
+      }
+
+      function resume() {
+        if (
+          !cancelled &&
+          !reloading &&
+          document.visibilityState === 'visible'
+        ) {
+          if (!state.busy) {
+            check();
+          }
+        }
+      }
+
+      pollers.push({
+        pause,
+        resume,
+      });
+
       // Establish the initial fingerprint.
-      check();
-
-      // Start independent polling.
-      const timer = window.setInterval(check, intervalMs);
-
-      timers.push(timer);
+      resume();
     });
 
-    // Stop all timers when navigating away or unmounting.
+    /**
+     * Handle browser tab visibility changes.
+     */
+    function handleVisibilityChange() {
+      if (document.visibilityState === 'hidden') {
+        pollers.forEach((poller) => poller.pause());
+      } else {
+        pollers.forEach((poller) => poller.resume());
+      }
+    }
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
+    /**
+     * Cleanup on navigation or unmount.
+     */
     return () => {
       cancelled = true;
 
-      timers.forEach((timer) => {
-        window.clearInterval(timer);
-      });
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+
+      pollers.forEach((poller) => poller.pause());
     };
   }, [pathname, content, apiBasePath]);
 
