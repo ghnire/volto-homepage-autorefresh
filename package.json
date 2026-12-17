@@ -1,7 +1,7 @@
 {
   "name": "volto-homepage-autorefresh",
-  "version": "0.2.0",
-  "description": "Volto addon to automatically refresh the homepage when content is updated.",
+  "version": "0.3.0",
+  "description": "Volto addon to automatically refresh a page when a change is detected in items in a list block.",
   "main": "src/index.js",
   "license": "MIT",
   "keywords": [
