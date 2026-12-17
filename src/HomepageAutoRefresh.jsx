@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react';
 import { useLocation } from 'react-router-dom';
 import config from '@plone/volto/registry';
+import { getListingSearchPayload, getListingCurrentPage } from './listingQuery';
 
 const MIN_INTERVAL_SECONDS = 10;
 const DEFAULT_INTERVAL_SECONDS = 60;
@@ -41,7 +42,8 @@ function getDynamicListings(content) {
       ) {
         listings.push({
           ...block,
-          id: blockPath,
+          id,
+          monitorId: blockPath,
         });
       }
 
@@ -71,22 +73,6 @@ function getPollingInterval(block) {
 }
 
 /**
- * Build the REST API query.
- */
-function getSearchPayload(block) {
-  const querystring = block.querystring;
-
-  return {
-    ...querystring,
-    query: querystring.query,
-    limit: querystring.limit ?? block.b_size ?? 20,
-    b_start: 0,
-    fullobjects: false,
-    metadata_fields: ['modified'],
-  };
-}
-
-/**
  * Fetch JSON from the Plone REST API.
  */
 async function fetchJSON(url, options = {}) {
@@ -110,19 +96,33 @@ async function fetchJSON(url, options = {}) {
 /**
  * Create a fingerprint of Listing results.
  */
-async function getListingFingerprint(block, apiBasePath, pathname, signal) {
+async function getListingFingerprint(
+  block,
+  apiBasePath,
+  pathname,
+  currentPage,
+  signal,
+) {
   const base = apiBasePath.replace(/\/$/, '');
   const pagePath = pathname === '/' ? '' : pathname.replace(/\/$/, '');
   const endpoint = `${base}${pagePath}/@querystring-search`;
 
-  const result = await fetchJSON(endpoint, {
-    method: 'POST',
+  const payload = getListingSearchPayload(block, currentPage);
+
+  const useGet = config.settings.querystringSearchGet === true;
+
+  const requestUrl = useGet
+    ? `${endpoint}?query=${encodeURIComponent(JSON.stringify(payload))}`
+    : endpoint;
+
+  const result = await fetchJSON(requestUrl, {
+    method: useGet ? 'GET' : 'POST',
     signal,
     headers: {
-      'Content-Type': 'application/json',
+      ...(useGet ? {} : { 'Content-Type': 'application/json' }),
       'Cache-Control': 'no-cache',
     },
-    body: JSON.stringify(getSearchPayload(block)),
+    ...(useGet ? {} : { body: JSON.stringify(payload) }),
   });
 
   return JSON.stringify({
@@ -149,6 +149,7 @@ export default function HomepageAutoRefresh({ content }) {
   const settings = config.settings.homepageAutoRefresh || {};
   const apiBasePath = settings.apiBasePath || '/++api++';
   const pathname = location.pathname;
+  const search = location.search;
 
   useEffect(() => {
     if (typeof window === 'undefined') {
@@ -164,6 +165,9 @@ export default function HomepageAutoRefresh({ content }) {
     }
 
     const listings = getDynamicListings(content);
+    listings.forEach((block) => {
+      block.currentPage = getListingCurrentPage(content, block.id, search);
+    });
 
     let cancelled = false;
     let reloading = false;
@@ -230,6 +234,7 @@ export default function HomepageAutoRefresh({ content }) {
             block,
             apiBasePath,
             pathname,
+            block.currentPage,
             controller.signal,
           );
 
@@ -335,7 +340,7 @@ export default function HomepageAutoRefresh({ content }) {
 
       pollers.forEach((poller) => poller.pause());
     };
-  }, [pathname, content, apiBasePath]);
+  }, [pathname, search, content, apiBasePath]);
 
   return null;
 }

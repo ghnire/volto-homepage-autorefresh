@@ -1,112 +1,109 @@
 # volto-homepage-autorefresh
 
-A Volto add-on that automatically reloads the current page when the results of an enabled Listing block change. Works on any page, including Listing blocks inside standard Volto Grid blocks.
+Volto add-on that monitors enabled Listing blocks and reloads the current page when their query results change. Supports top-level and nested Grid Listing blocks.
 
-**Current version: v0.5.0 (Production Hardening)**
-
-## Features
-
-- Site-wide monitoring of standard Volto Listing blocks.
-- Recursive discovery of Listing blocks nested in containers using `blocks` and `blocks_layout.items` (including standard Grid blocks).
-- Per-Listing editor controls: enable/disable dynamic updates and configure a polling interval.
-- Minimum polling interval: **10 seconds**; default: **60 seconds**.
-- Full-page reload when monitored results change.
-- Pauses polling and aborts active requests when the browser tab becomes hidden.
-- Checks immediately when the tab becomes visible again.
-- Prevents overlapping requests for each Listing block.
-- Cancels requests and clears timers when navigating away or unmounting.
-- Keeps the last successful fingerprint across transient errors; retries with exponential backoff, capped at **5 minutes**.
-- No changes to Volto core are required.
+Version: 0.6.0 (Reliable Change Detection)
 
 ## Compatibility
 
-Developed and manually tested with **Volto 18.7.0** and **Plone 6.0.14**. Compatibility with other versions has not been established.
+Developed and manually validated with Plone 6.0.14 and Volto 18.7.0. Other versions are not yet verified.
 
-## Installation
+## Features
 
-Install this add-on in your Volto frontend using your existing pnpm workspace/package setup, then include `volto-homepage-autorefresh` in the project's add-on configuration. Restart the frontend after changing add-on registration.
+- Monitoring on all supported page views, including standard Grid-nested Listing blocks.
+- Editor-controlled enable/disable and per-Listing polling interval (minimum 10 seconds; default 60 seconds).
+- Recursive Listing discovery and recursive, idempotent schema registration for available nested block configurations.
+- Full-page reload when monitored query results change.
+- Pauses polling when the tab is hidden and immediately checks again when visible.
+- One active request per Listing, with cancellation on navigation/unmount.
+- Failure recovery with exponential backoff, capped at 300 seconds; failed requests do not replace the last successful fingerprint.
+- v0.6.0 query alignment with Volto 18.7.0, including path depth, sort order, batch size, pagination, and configured GET/POST method.
 
-The add-on's `applyConfig` registers the Listing editor schema and wraps the relevant page views. For container block configurations that clone their own `blocksConfig`, the add-on recursively registers the Listing schema enhancer against the configurations available at initialization. **Load this add-on after add-ons that register additional container block configurations.**
+## Installation and configuration
 
-The REST API base path defaults to `/++api++`. It can be configured through `config.settings.homepageAutoRefresh.apiBasePath`.
+Install the package in your Volto frontend's pnpm workspace and register `volto-homepage-autorefresh` in your project's add-on list. Restart the frontend after changes to add-on registration.
 
-## Editor configuration
+The add-on's `applyConfig` registers editor settings and wraps supported page views. Load it after add-ons that register custom nested block configurations so those configurations can be discovered.
 
-1. Edit a page containing a Listing block, either at the top level or inside a supported Grid.
-2. Select the Listing block and open **Dynamic updates** in the sidebar.
-3. Enable **Enable dynamic updates**.
-4. Set **Update interval (seconds)**, at least 10 seconds. If unspecified, the watcher defaults to 60 seconds.
-5. Configure at least one Listing **Criteria** query condition and save the page.
+The default REST API base path is `/++api++`. Override it through `config.settings.homepageAutoRefresh.apiBasePath` if necessary.
 
-**Important:** Listings without a nonempty `querystring.query` array are not monitored. Plone's `@querystring-search` endpoint rejects an empty query with `BadRequest: No query supplied`.
+Do not permanently set `config.settings.querystringSearchGet` in this add-on. The watcher follows the host Volto application's setting: POST with JSON by default, or GET with an encoded `query` URL parameter when enabled.
 
-Each enabled Listing block is monitored independently. The add-on does not poll while editing or adding content.
+## Editor setup
+
+1. Edit a page containing a Listing block, including a Listing inside a standard Grid.
+2. Select the Listing and open the **Dynamic updates** fieldset.
+3. Enable dynamic updates and set the interval in seconds (at least 10).
+4. Configure at least one Listing criterion and save.
+
+Listings without a nonempty `querystring.query` are intentionally skipped. The Plone REST API rejects an empty query with `BadRequest: No query supplied`.
 
 ## How monitoring works
 
-1. On the current page, recursively find enabled Listing blocks with nonempty query criteria.
-2. POST each Listing's query to the page-context REST endpoint, for example `/++api++/news/@querystring-search`.
-3. Establish a baseline fingerprint from the initial successful response. The fingerprint includes the total result count and returned item metadata such as ID, title, description, modification and date fields.
-4. Compare subsequent successful responses with the baseline. If a fingerprint changes, reload the entire page.
+1. Discover enabled Listing blocks recursively in `blocks` / `blocks_layout.items` containers.
+2. Build a query matching Volto's Listing query conventions, without mutating saved block data.
+3. Query the current page context, for example `/++api++/news/@querystring-search`.
+4. Establish a baseline fingerprint from the first successful response.
+5. Compare later responses and reload the page when the returned result set changes.
 
-The request uses the Listing's query, result limit, `b_start: 0`, `fullobjects: false`, and `metadata_fields: ['modified']`. The watcher observes the returned result window, not necessarily every item in a paginated collection.
+The fingerprint includes `items_total` and ordered item data such as `@id`, title, description, `modified`, and date fields. It can detect additions, deletions, modifications, and reordered returned results. Only the returned result window is monitored.
 
-## v0.5.0: Production hardening
+## v0.6.0: Query equivalence and pagination
 
-### Visibility-aware polling
+The `src/listingQuery.js` helper aligns the polling request with Volto 18.7.0's Listing query handling:
 
-- While the tab is visible, each Listing follows its own configured interval.
-- When the tab becomes hidden, scheduled timers are cleared and active requests are aborted.
-- When the tab becomes visible again, each Listing is checked immediately, then normal scheduling resumes.
-- A pending-resume safeguard handles rapid hide/show transitions while an aborted request is still settling.
+- Uses `querystring.b_size` or Volto's `settings.defaultPageSize` (25 in the tested environment).
+- Preserves configured `limit`, `query`, `sort_on`, and `sort_order`.
+- Applies Volto's `depth` transformation to path criteria (`path::depth`).
+- Converts boolean sort order to `ascending` or `descending`.
+- Computes `b_start` from the current page and batch size.
+- Uses the host application's `settings.querystringSearchGet` to choose GET or POST.
 
-### Request lifecycle
+The watcher reads Listing pagination from the URL using Volto's `findBlocks()` and `slugify()` conventions. A single Listing/Search pagination block uses `page`; multiple pagination blocks use a block-specific key. Nested Listing blocks count toward this decision. The local Listing block ID is kept separate from the watcher's unique nested monitor ID.
 
-- Only one request per Listing may be active at a time.
-- Requests receive an `AbortController` signal.
-- Navigating to another page or unmounting the watcher aborts outstanding requests and clears scheduled timers.
-- Intentional aborts are not treated as backend failures.
+Changing the active pagination page restarts monitoring with a fresh baseline, so navigation between result pages is not mistaken for a content change.
 
-### Error recovery and backoff
+Note: Normal Volto Listing variations can request different metadata or full objects. The watcher uses metadata suitable for fingerprinting; exact payload equality is not required, but matching item identities, order, and totals are important.
 
-- Failed requests do not trigger page reloads or replace the last successful fingerprint.
-- Consecutive failures increase the retry delay exponentially, up to 300 seconds.
-- A successful response resets the failure count and restores the normal polling interval.
+## v0.5.0: Polling reliability
 
-For a 10-second interval, retry delays after successive failures are 20, 40, 80, 160, and 300 seconds (capped thereafter).
+- Polling stops while the browser tab is hidden; pending requests are aborted.
+- Returning to the tab triggers an immediate check, including after rapid tab switching.
+- Independent per-Listing scheduling prevents overlapping requests.
+- Timers and requests are cleaned up on route changes and unmount.
+- Transient errors preserve the previous successful baseline and retry with exponential backoff.
+- For a 10-second interval, successive failure delays are 20, 40, 80, 160, then 300 seconds maximum. Successful requests reset the failure counter.
 
-## Testing checklist
+## Validation checklist
 
-- [ ] Top-level Listing: editor settings appear once and polling works.
-- [ ] Grid-nested Listing: editor settings appear once and polling works.
-- [ ] Two Listings with different intervals poll independently.
-- [ ] A change to a returned item causes a full-page reload.
-- [ ] Hidden tab: no new polls; active requests are cancelled.
-- [ ] Returning to the tab triggers an immediate check.
-- [ ] Rapid tab switching does not stall polling.
-- [ ] Blocking `@querystring-search` produces backoff without reload.
-- [ ] Restoring the endpoint resumes polling at the configured interval.
-- [ ] Navigation cancels old-page requests; no new old-page requests start.
+- [x] Top-level and Grid-nested Listing discovery and editor settings.
+- [x] Independent polling and v0.5.0 visibility, cancellation, backoff, and recovery behavior.
+- [x] Query criteria, sorting, default batch size, and first-page result equivalence on tested Listings.
+- [x] Current-page pagination, including multiple and nested Listings.
+- [x] POST and GET modes in the test environment.
+- [x] New, modified, deleted, and reordered Listing results trigger refresh.
 
-These v0.5.0 behaviors were manually tested in the development environment. Automated regression tests remain a future improvement.
+These are manual validation results reported for the test environment, not an automated cross-version test suite.
 
 ## Limitations
 
-- The refresh action is a **full-page reload**, not a partial Listing update.
-- Nested discovery requires container data in Volto's `blocks` / `blocks_layout` format; arbitrary third-party container formats are not supported automatically.
-- Additional container block configurations created after this add-on initializes may need add-on load-order adjustments.
-- Listings without explicit, nonempty query criteria are skipped.
-- Polling queries should be validated against the actual Listing rendering for relative paths, sorting, permissions, and other Listing-specific behavior before broad production rollout.
-- Fingerprints cover the returned result window; changes outside that window may not be detected until they affect the returned results.
+- Refresh is a full-page reload, not an in-place block update.
+- Nested discovery supports `blocks` and `blocks_layout` containers such as standard Volto Grid; other container formats may require adaptation.
+- Configuration registration sees nested `blocksConfig` entries available at initialization; add-on load order matters.
+- Empty-query Listing blocks are not monitored.
+- Only the active returned result window is fingerprinted, not all pages of a paginated result set.
+- Query equivalence and visibility should also be tested with anonymous users and production-specific Listing variations and permissions before v1.0.0.
+- Automated regression tests are planned, not yet included in the documented validation.
 
 ## Version history
 
-- **v0.1.0:** Initial homepage auto-refresh.
-- **v0.2.0:** Editor-controlled per-Listing polling and modification-aware fingerprints.
-- **v0.3.0:** Site-wide monitoring on all supported page views.
-- **v0.4.0:** Nested Listing discovery, recursive schema registration, and idempotent editor schema enhancement.
-- **v0.5.0:** Visibility-aware polling, request cancellation, overlap prevention, failure backoff, and recovery.
+- v0.1.0: Initial homepage refresh.
+- v0.2.0: Per-Listing editor settings and polling.
+- v0.3.0: Site-wide page monitoring.
+- v0.4.0: Nested Listing discovery and idempotent recursive schema registration.
+- v0.5.0: Visibility-aware polling, cancellation, overlap prevention, and failure recovery.
+- v0.6.0: Volto-aligned queries, active-page pagination, GET/POST compatibility, and validated change detection.
 
 ## License
 
-Refer to the repository's license file for license terms.
+See the repository's license file for applicable terms.
