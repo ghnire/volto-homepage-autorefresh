@@ -53,8 +53,15 @@ function getDynamicListings(content) {
         });
       }
 
+      // Standard Volto containers, including Grid.
       if (block.blocks && block.blocks_layout) {
         traverse(block, blockPath);
+      }
+
+      // Containers that store their children under data,
+      // including @eeacms/volto-columns-block.
+      if (block.data?.blocks && block.data?.blocks_layout) {
+        traverse(block.data, blockPath);
       }
     });
   }
